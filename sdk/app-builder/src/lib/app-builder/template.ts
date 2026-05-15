@@ -144,8 +144,7 @@ body,
 body {
   margin: 0;
   font-family:
-    ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
-    sans-serif;
+    Georgia, "Times New Roman", Times, serif;
 }
 
 .boilerplate {
