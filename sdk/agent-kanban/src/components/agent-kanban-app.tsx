@@ -44,8 +44,10 @@ import { Textarea } from "@/components/ui/textarea"
 import type {
   AgentCard,
   AgentListResponse,
+  AgentRunSummary,
   CreateAgentResponse,
   ModelOption,
+  ModelParamOption,
   PublicSession,
   RepositoryOption,
 } from "@/lib/agents/types"
@@ -73,6 +75,13 @@ type ApiError = {
   code?: string
   error?: string
 }
+
+type AgentListFilters = {
+  includeArchived: boolean
+  prUrl?: string
+}
+
+type AgentCardAction = "archive" | "unarchive" | "delete"
 
 const sessionStorageKey = "agent-kanban-session-id"
 const defaultGroupBy: GroupBy = "status"
@@ -129,32 +138,42 @@ export function AgentKanbanApp() {
   const [groupBy, setGroupBy] = React.useState<GroupBy>(defaultGroupBy)
   const [sidebarFilter, setSidebarFilter] = React.useState<SidebarFilter>("all")
   const [query, setQuery] = React.useState("")
+  const [includeArchived, setIncludeArchived] = React.useState(false)
+  const [prUrlFilter, setPrUrlFilter] = React.useState("")
+  const [cardActionAgentId, setCardActionAgentId] = React.useState<string | null>(null)
+  const [runDrawerAgent, setRunDrawerAgent] = React.useState<AgentCard | null>(null)
+  const [runDrawerRuns, setRunDrawerRuns] = React.useState<AgentRunSummary[]>([])
+  const [runDrawerLoading, setRunDrawerLoading] = React.useState(false)
+  const [runDrawerError, setRunDrawerError] = React.useState<string | null>(null)
   const [isLoading, setIsLoading] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const [isCreateOpen, setIsCreateOpen] = React.useState(false)
   const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false)
 
-  const loadBoard = React.useCallback(async (sessionId: string) => {
-    setIsLoading(true)
-    setError(null)
-    try {
-      const [agentResult, repositoryResult, modelResult] = await Promise.all([
-        apiFetch<AgentListResponse>("/api/agents", sessionId),
-        apiFetch<{ repositories: RepositoryOption[] }>(
-          "/api/repositories",
-          sessionId
-        ),
-        apiFetch<{ models: ModelOption[] }>("/api/models", sessionId),
-      ])
-      setAgents(agentResult.agents)
-      setRepositories(repositoryResult.repositories)
-      setModels(modelResult.models)
-    } catch (loadError) {
-      setError(errorMessage(loadError, "Failed to load cloud agents."))
-    } finally {
-      setIsLoading(false)
-    }
-  }, [])
+  const loadBoard = React.useCallback(
+    async (sessionId: string, filters: AgentListFilters) => {
+      setIsLoading(true)
+      setError(null)
+      try {
+        const [agentResult, repositoryResult, modelResult] = await Promise.all([
+          apiFetch<AgentListResponse>(agentsEndpoint(filters), sessionId),
+          apiFetch<{ repositories: RepositoryOption[] }>(
+            "/api/repositories",
+            sessionId
+          ),
+          apiFetch<{ models: ModelOption[] }>("/api/models", sessionId),
+        ])
+        setAgents(agentResult.agents)
+        setRepositories(repositoryResult.repositories)
+        setModels(modelResult.models)
+      } catch (loadError) {
+        setError(errorMessage(loadError, "Failed to load cloud agents."))
+      } finally {
+        setIsLoading(false)
+      }
+    },
+    []
+  )
 
   React.useEffect(() => {
     let cancelled = false
@@ -173,7 +192,7 @@ export function AgentKanbanApp() {
         window.localStorage.setItem(sessionStorageKey, restored.id)
         setSession(restored)
         setStatus("ready")
-        await loadBoard(restored.id)
+        await loadBoard(restored.id, listFilters(false, ""))
       } catch {
         if (!cancelled) {
           window.localStorage.removeItem(sessionStorageKey)
@@ -192,14 +211,14 @@ export function AgentKanbanApp() {
     window.localStorage.setItem(sessionStorageKey, nextSession.id)
     setSession(nextSession)
     setStatus("ready")
-    await loadBoard(nextSession.id)
+    await loadBoard(nextSession.id, listFilters(includeArchived, prUrlFilter))
   }
 
   async function handleRefresh() {
     if (!session) {
       return
     }
-    await loadBoard(session.id)
+    await loadBoard(session.id, listFilters(includeArchived, prUrlFilter))
   }
 
   async function handleForgetKey() {
@@ -215,7 +234,84 @@ export function AgentKanbanApp() {
   async function handleAgentCreated(agent: AgentCard) {
     setAgents((current) => [agent, ...current])
     if (session) {
-      await loadBoard(session.id)
+      await loadBoard(session.id, listFilters(includeArchived, prUrlFilter))
+    }
+  }
+
+  async function handleArchivedFilterChange(checked: boolean) {
+    setIncludeArchived(checked)
+    if (session) {
+      await loadBoard(session.id, listFilters(checked, prUrlFilter))
+    }
+  }
+
+  async function handlePrUrlFilterSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (session) {
+      await loadBoard(session.id, listFilters(includeArchived, prUrlFilter))
+    }
+  }
+
+  async function handlePrUrlFilterClear() {
+    setPrUrlFilter("")
+    if (session) {
+      await loadBoard(session.id, listFilters(includeArchived, ""))
+    }
+  }
+
+  async function handleAgentCardAction(agent: AgentCard, action: AgentCardAction) {
+    if (!session) {
+      return
+    }
+
+    if (
+      action === "delete" &&
+      !window.confirm(`Delete "${agent.title}"? This cannot be undone.`)
+    ) {
+      return
+    }
+
+    setCardActionAgentId(agent.id)
+    setError(null)
+    try {
+      await apiFetch(
+        `/api/agents/${encodeURIComponent(agent.id)}`,
+        session.id,
+        action === "delete"
+          ? { method: "DELETE" }
+          : {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action }),
+            }
+      )
+      await loadBoard(session.id, listFilters(includeArchived, prUrlFilter))
+    } catch (actionError) {
+      setError(errorMessage(actionError, "Failed to update cloud agent."))
+    } finally {
+      setCardActionAgentId(null)
+    }
+  }
+
+  async function handleOpenRunHistory(agent: AgentCard) {
+    if (!session) {
+      return
+    }
+
+    setRunDrawerAgent(agent)
+    setRunDrawerRuns([])
+    setRunDrawerError(null)
+    setRunDrawerLoading(true)
+    try {
+      const response = await apiFetch<{ runs: AgentRunSummary[] }>(
+        `/api/agents/${encodeURIComponent(agent.id)}/runs`,
+        session.id
+      )
+      setRunDrawerRuns(response.runs)
+    } catch (runsError) {
+      setRunDrawerError(errorMessage(runsError, "Failed to load run history."))
+    } finally {
+      setRunDrawerLoading(false)
     }
   }
 
@@ -371,6 +467,45 @@ export function AgentKanbanApp() {
             />
           </div>
 
+          <form
+            className="hidden min-w-64 items-center gap-2 lg:flex"
+            onSubmit={handlePrUrlFilterSubmit}
+          >
+            <Input
+              value={prUrlFilter}
+              onChange={(event) => setPrUrlFilter(event.target.value)}
+              placeholder="Filter by PR URL..."
+              className="h-8 bg-muted/40"
+            />
+            <Button type="submit" variant="outline" size="sm" disabled={isLoading}>
+              Apply
+            </Button>
+            {prUrlFilter.trim() ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={handlePrUrlFilterClear}
+                disabled={isLoading}
+              >
+                Clear
+              </Button>
+            ) : null}
+          </form>
+
+          <label className="hidden items-center gap-2 rounded-lg border px-2 py-1 text-xs text-muted-foreground lg:flex">
+            <input
+              type="checkbox"
+              className="size-4 accent-primary"
+              checked={includeArchived}
+              onChange={(event) => {
+                void handleArchivedFilterChange(event.target.checked)
+              }}
+              disabled={isLoading}
+            />
+            Archived
+          </label>
+
           <Select
             items={selectableGroupOptions.map((option) => ({
               label: groupOptionLabel(option),
@@ -451,6 +586,9 @@ export function AgentKanbanApp() {
                     title={group.title}
                     icon={selectedGroupOption?.icon ?? CirclesFourIcon}
                     agents={group.agents}
+                    actionAgentId={cardActionAgentId}
+                    onAgentAction={handleAgentCardAction}
+                    onShowRuns={handleOpenRunHistory}
                   />
                 ))
               ) : showBoardLoading ? (
@@ -470,6 +608,16 @@ export function AgentKanbanApp() {
           repositories={repositories}
           onClose={() => setIsCreateOpen(false)}
           onCreated={handleAgentCreated}
+        />
+      ) : null}
+
+      {runDrawerAgent ? (
+        <RunHistoryDrawer
+          agent={runDrawerAgent}
+          runs={runDrawerRuns}
+          isLoading={runDrawerLoading}
+          error={runDrawerError}
+          onClose={() => setRunDrawerAgent(null)}
         />
       ) : null}
     </div>
@@ -581,10 +729,16 @@ function BoardColumn({
   title,
   icon: Icon,
   agents,
+  actionAgentId,
+  onAgentAction,
+  onShowRuns,
 }: {
   title: string
   icon: IconComponent
   agents: AgentCard[]
+  actionAgentId: string | null
+  onAgentAction: (agent: AgentCard, action: AgentCardAction) => Promise<void>
+  onShowRuns: (agent: AgentCard) => Promise<void>
 }) {
   return (
     <section className="flex w-80 shrink-0 flex-col rounded-xl bg-muted/20">
@@ -597,7 +751,13 @@ function BoardColumn({
       </header>
       <div className="flex flex-col gap-2 p-2">
         {agents.map((agent) => (
-          <AgentCardPreview key={agent.id} agent={agent} />
+          <AgentCardPreview
+            key={agent.id}
+            agent={agent}
+            isActionPending={actionAgentId === agent.id}
+            onAction={onAgentAction}
+            onShowRuns={onShowRuns}
+          />
         ))}
       </div>
     </section>
@@ -725,9 +885,20 @@ function GroupOptionContent({ option }: { option: SelectableGroupOption }) {
   )
 }
 
-function AgentCardPreview({ agent }: { agent: AgentCard }) {
+function AgentCardPreview({
+  agent,
+  isActionPending,
+  onAction,
+  onShowRuns,
+}: {
+  agent: AgentCard
+  isActionPending: boolean
+  onAction: (agent: AgentCard, action: AgentCardAction) => Promise<void>
+  onShowRuns: (agent: AgentCard) => Promise<void>
+}) {
   const previewArtifact = getPreviewArtifact(agent.artifacts)
   const hasCardContent = Boolean(agent.latestMessage || previewArtifact)
+  const isArchived = agent.archived || agent.status.toLowerCase() === "archived"
 
   return (
     <Card
@@ -767,6 +938,40 @@ function AgentCardPreview({ agent }: { agent: AgentCard }) {
           </a>
         ) : null}
       </CardFooter>
+      <div className="flex flex-wrap gap-1 px-3 pb-3">
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          onClick={() => {
+            void onShowRuns(agent)
+          }}
+        >
+          Runs
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          onClick={() => {
+            void onAction(agent, isArchived ? "unarchive" : "archive")
+          }}
+          disabled={isActionPending}
+        >
+          {isArchived ? "Unarchive" : "Archive"}
+        </Button>
+        <Button
+          type="button"
+          variant="destructive"
+          size="xs"
+          onClick={() => {
+            void onAction(agent, "delete")
+          }}
+          disabled={isActionPending}
+        >
+          Delete
+        </Button>
+      </div>
     </Card>
   )
 }
@@ -831,6 +1036,105 @@ function ArtifactTile({ artifact }: { artifact: AgentCard["artifacts"][number] }
   )
 }
 
+function RunHistoryDrawer({
+  agent,
+  runs,
+  isLoading,
+  error,
+  onClose,
+}: {
+  agent: AgentCard
+  runs: AgentRunSummary[]
+  isLoading: boolean
+  error: string | null
+  onClose: () => void
+}) {
+  return (
+    <div className="fixed inset-0 z-40 flex justify-end bg-background/60 backdrop-blur-sm">
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="run-history-title"
+        className="flex h-full w-full max-w-md flex-col border-l bg-background shadow-2xl"
+      >
+        <header className="flex items-start justify-between gap-4 border-b p-4">
+          <div className="min-w-0">
+            <h2 id="run-history-title" className="truncate text-base font-semibold">
+              Run history
+            </h2>
+            <p className="mt-1 truncate text-sm text-muted-foreground">{agent.title}</p>
+          </div>
+          <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label="Close">
+            <XIcon />
+          </Button>
+        </header>
+
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="flex flex-col gap-3 p-4">
+            {isLoading ? (
+              <div className="rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">
+                Loading runs...
+              </div>
+            ) : null}
+
+            {error ? (
+              <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
+                {error}
+              </div>
+            ) : null}
+
+            {!isLoading && !error && runs.length === 0 ? (
+              <div className="rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">
+                No runs returned for this agent.
+              </div>
+            ) : null}
+
+            {runs.map((run, index) => (
+              <Card key={run.id ?? `${agent.id}-${index}`} size="sm" className="gap-3">
+                <CardHeader className="gap-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <CardTitle className="truncate">
+                        {run.id ? `Run ${run.id}` : `Run ${index + 1}`}
+                      </CardTitle>
+                      <CardDescription className="text-xs">
+                        {formatRelativeTime(run.createdAt)}
+                      </CardDescription>
+                    </div>
+                    {run.status ? <StatusBadge status={run.status} /> : null}
+                  </div>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-2 text-sm">
+                  <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+                    <Badge variant="outline">
+                      Duration {formatDuration(run.durationMs)}
+                    </Badge>
+                    {run.prUrl ? (
+                      <a
+                        href={run.prUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center rounded-md border px-2 py-0.5 text-foreground underline-offset-4 hover:underline"
+                      >
+                        PR
+                      </a>
+                    ) : null}
+                  </div>
+                  {run.result ? (
+                    <p className="whitespace-pre-wrap text-muted-foreground">{run.result}</p>
+                  ) : (
+                    <p className="text-muted-foreground">No result recorded.</p>
+                  )}
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+        </ScrollArea>
+      </aside>
+    </div>
+  )
+}
+
 function CreateAgentDialog({
   sessionId,
   repositories,
@@ -848,6 +1152,9 @@ function CreateAgentDialog({
   const [prompt, setPrompt] = React.useState("")
   const [repositoryId, setRepositoryId] = React.useState(repositories[0]?.id ?? "")
   const [modelId, setModelId] = React.useState(models[0]?.id ?? "")
+  const [modelParams, setModelParams] = React.useState<ModelParamOption[]>(
+    models[0]?.defaultParams ?? []
+  )
   const [branch, setBranch] = React.useState("")
   const [autoCreatePR, setAutoCreatePR] = React.useState(true)
   const [isSubmitting, setIsSubmitting] = React.useState(false)
@@ -855,6 +1162,8 @@ function CreateAgentDialog({
   const selectedRepositoryId = repositoryId || repositories[0]?.id || ""
   const hasModels = models.length > 0
   const selectedModelId = modelId || models[0]?.id || ""
+  const selectedModel = models.find((model) => model.id === selectedModelId)
+  const selectedVariantKey = selectedVariantForParams(selectedModel, modelParams)
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -868,7 +1177,9 @@ function CreateAgentDialog({
           name,
           prompt,
           repositoryId: selectedRepositoryId,
-          ...(hasModels && selectedModelId ? { modelId: selectedModelId } : {}),
+          ...(hasModels && selectedModelId
+            ? { modelId: selectedModelId, modelParams }
+            : {}),
           branch,
           autoCreatePR,
         }),
@@ -945,34 +1256,122 @@ function CreateAgentDialog({
               </label>
 
               {hasModels ? (
-                <label className="flex flex-col gap-2 text-sm font-medium">
-                  Model
-                  <Select
-                    items={models.map((model) => ({
-                      label: model.label,
-                      value: model.id,
-                    }))}
-                    value={selectedModelId}
-                    onValueChange={(value) => {
-                      if (value) {
-                        setModelId(value)
-                      }
-                    }}
-                  >
-                    <SelectTrigger aria-label="Model" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent align="start">
-                      <SelectGroup>
-                        {models.map((model) => (
-                          <SelectItem key={model.id} value={model.id}>
-                            {model.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </label>
+                <div className="flex flex-col gap-3 text-sm font-medium">
+                  <label className="flex flex-col gap-2">
+                    Model
+                    <Select
+                      items={models.map((model) => ({
+                        label: model.label,
+                        value: model.id,
+                      }))}
+                      value={selectedModelId}
+                      onValueChange={(value) => {
+                        const nextModel = models.find((model) => model.id === value)
+                        if (nextModel) {
+                          setModelId(nextModel.id)
+                          setModelParams(nextModel.defaultParams)
+                        }
+                      }}
+                    >
+                      <SelectTrigger aria-label="Model" className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent align="start">
+                        <SelectGroup>
+                          {models.map((model) => (
+                            <SelectItem key={model.id} value={model.id}>
+                              <span className="flex flex-col items-start gap-0.5">
+                                <span>{model.label}</span>
+                                {model.description ? (
+                                  <span className="text-xs text-muted-foreground">
+                                    {model.description}
+                                  </span>
+                                ) : null}
+                              </span>
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </label>
+
+                  {selectedModel?.variants.length ? (
+                    <label className="flex flex-col gap-2">
+                      Variant
+                      <Select
+                        items={selectedModel.variants.map((variant) => ({
+                          label: variant.label,
+                          value: variant.id,
+                        }))}
+                        value={selectedVariantKey}
+                        onValueChange={(value) => {
+                          const variant = selectedModel.variants.find(
+                            (item) => item.id === value
+                          )
+                          if (variant) {
+                            setModelParams(variant.params)
+                          }
+                        }}
+                      >
+                        <SelectTrigger aria-label="Model variant" className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent align="start">
+                          <SelectGroup>
+                            {selectedModel.variants.map((variant) => (
+                              <SelectItem key={variant.id} value={variant.id}>
+                                <span className="flex flex-col items-start gap-0.5">
+                                  <span>{variant.label}</span>
+                                  {variant.description ? (
+                                    <span className="text-xs text-muted-foreground">
+                                      {variant.description}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    </label>
+                  ) : null}
+
+                  {selectedModel?.parameters.map((parameter) => (
+                    <label key={parameter.id} className="flex flex-col gap-2">
+                      {parameter.label}
+                      <Select
+                        items={parameter.values.map((value) => ({
+                          label: value.label,
+                          value: value.id,
+                        }))}
+                        value={modelParamValue(modelParams, parameter.id)}
+                        onValueChange={(value) => {
+                          if (value) {
+                            setModelParams((current) =>
+                              setModelParamValue(current, parameter.id, value)
+                            )
+                          }
+                        }}
+                      >
+                        <SelectTrigger
+                          aria-label={`Model parameter ${parameter.label}`}
+                          className="w-full"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent align="start">
+                          <SelectGroup>
+                            {parameter.values.map((value) => (
+                              <SelectItem key={value.id} value={value.id}>
+                                {value.label}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    </label>
+                  ))}
+                </div>
               ) : null}
             </div>
 
@@ -1173,6 +1572,7 @@ function searchAgents(agents: AgentCard[], query: string) {
       agent.branch,
       agent.createdBy,
       agent.latestMessage,
+      agent.prUrl,
     ]
       .filter(Boolean)
       .some((value) => value?.toLowerCase().includes(normalizedQuery))
@@ -1215,6 +1615,64 @@ function getPreviewArtifact(artifacts: AgentCard["artifacts"]) {
     artifacts[0] ??
     null
   )
+}
+
+function listFilters(includeArchived: boolean, prUrl: string): AgentListFilters {
+  return {
+    includeArchived,
+    prUrl: prUrl.trim() || undefined,
+  }
+}
+
+function agentsEndpoint(filters: AgentListFilters) {
+  const params = new URLSearchParams()
+  if (filters.includeArchived) {
+    params.set("includeArchived", "true")
+  }
+  if (filters.prUrl) {
+    params.set("prUrl", filters.prUrl)
+  }
+
+  const queryString = params.toString()
+  return queryString ? `/api/agents?${queryString}` : "/api/agents"
+}
+
+function modelParamValue(params: ModelParamOption[], parameterId: string) {
+  return params.find((param) => param.id === parameterId)?.value ?? ""
+}
+
+function setModelParamValue(
+  params: ModelParamOption[],
+  parameterId: string,
+  value: string
+) {
+  const next = params.filter((param) => param.id !== parameterId)
+  next.push({ id: parameterId, value })
+  return next
+}
+
+function selectedVariantForParams(
+  model: ModelOption | undefined,
+  params: ModelParamOption[]
+) {
+  if (!model?.variants.length) {
+    return ""
+  }
+
+  return (
+    model.variants.find((variant) => modelParamsEqual(variant.params, params))?.id ??
+    model.variants.find((variant) => variant.isDefault)?.id ??
+    model.variants[0].id
+  )
+}
+
+function modelParamsEqual(left: ModelParamOption[], right: ModelParamOption[]) {
+  if (left.length !== right.length) {
+    return false
+  }
+
+  const rightById = new Map(right.map((param) => [param.id, param.value]))
+  return left.every((param) => rightById.get(param.id) === param.value)
 }
 
 async function apiFetch<T>(
@@ -1347,4 +1805,23 @@ function formatRelativeTime(value: string | undefined) {
 
   const days = Math.floor(hours / 24)
   return `${days}d ago`
+}
+
+function formatDuration(value: number | undefined) {
+  if (value === undefined) {
+    return "unknown"
+  }
+
+  if (value < 1000) {
+    return `${value}ms`
+  }
+
+  const seconds = value / 1000
+  if (seconds < 60) {
+    return `${seconds.toFixed(1)}s`
+  }
+
+  const minutes = Math.floor(seconds / 60)
+  const remainingSeconds = Math.round(seconds % 60)
+  return `${minutes}m ${remainingSeconds}s`
 }

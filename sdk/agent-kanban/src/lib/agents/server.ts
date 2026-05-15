@@ -8,10 +8,14 @@ import { Agent, Cursor } from "@cursor/sdk"
 import type {
   AgentCard,
   AgentListResponse,
+  AgentRunSummary,
   ArtifactPreview,
   CreateAgentInput,
   CreateAgentResponse,
   ModelOption,
+  ModelParameterOption,
+  ModelParamOption,
+  ModelVariantOption,
   PublicSession,
   PublicUser,
   RepositoryOption,
@@ -40,6 +44,9 @@ type SdkAgentLike = UnknownRecord & {
 type AgentNamespace = {
   list?: (options: UnknownRecord) => Promise<unknown>
   listRuns?: (agentId: string, options?: UnknownRecord) => Promise<unknown>
+  archive?: (agentId: string, options?: UnknownRecord) => Promise<unknown>
+  unarchive?: (agentId: string, options?: UnknownRecord) => Promise<unknown>
+  delete?: (agentId: string, options?: UnknownRecord) => Promise<unknown>
   create: (options: UnknownRecord) => Promise<SdkAgentLike>
   get?: (id: string, options?: UnknownRecord) => Promise<unknown>
   resume?: (id: string, options?: UnknownRecord) => Promise<SdkAgentLike>
@@ -55,17 +62,6 @@ type RepositoryCacheEntry = {
   loadedAt: number
   repositories: RepositoryOption[]
   rawById: Map<string, unknown>
-}
-
-type RunSummary = {
-  id?: string
-  status?: string
-  createdAt?: string
-  durationMs?: number
-  result?: string
-  branch?: string
-  prUrl?: string
-  repoUrl?: string
 }
 
 const settingsDir = path.join(os.homedir(), ".agent-kanban")
@@ -278,7 +274,12 @@ export async function createCloudAgent(
     apiKey,
     name: input.name?.trim() || prompt.slice(0, 80),
     ...(input.modelId && input.modelId !== "auto"
-      ? { model: { id: input.modelId } }
+      ? {
+          model: {
+            id: input.modelId,
+            ...(input.modelParams?.length ? { params: input.modelParams } : {}),
+          },
+        }
       : {}),
     cloud: {
       repos: [cloudRepository],
@@ -379,7 +380,7 @@ export async function listArtifactsForAgent(
 export async function listRunsForAgent(
   apiKey: string,
   agentId: string
-): Promise<RunSummary[]> {
+): Promise<AgentRunSummary[]> {
   if (!agentSdk.listRuns) {
     return []
   }
@@ -392,6 +393,34 @@ export async function listRunsForAgent(
   const rawRuns = extractArray(response, ["items", "runs", "data", "results"])
 
   return rawRuns.map(normalizeRun)
+}
+
+export async function archiveCloudAgent(apiKey: string, agentId: string): Promise<void> {
+  await runCloudAgentAction(apiKey, agentId, "archive")
+}
+
+export async function unarchiveCloudAgent(
+  apiKey: string,
+  agentId: string
+): Promise<void> {
+  await runCloudAgentAction(apiKey, agentId, "unarchive")
+}
+
+export async function deleteCloudAgent(apiKey: string, agentId: string): Promise<void> {
+  await runCloudAgentAction(apiKey, agentId, "delete")
+}
+
+async function runCloudAgentAction(
+  apiKey: string,
+  agentId: string,
+  action: "archive" | "unarchive" | "delete"
+) {
+  const method = agentSdk[action]
+  if (!method) {
+    throw new Error(`This version of @cursor/sdk does not support Agent.${action}.`)
+  }
+
+  await method(agentId, { apiKey })
 }
 
 export async function downloadArtifact(
@@ -572,6 +601,7 @@ function normalizeAgent(rawAgent: unknown): AgentCard {
     firstString(record, ["id", "agentId", "uuid"]) ?? `agent-${randomUUID()}`
   const status =
     normalizeAgentStatus(record) ?? normalizeAgentStatus(asRecord(record.latestRun))
+  const archived = record.archived === true || status?.toLowerCase() === "archived"
   const repositoryRecord = firstRecord(record, ["repository", "repo", "cloud"])
   const repoString = firstStringFromArray(record.repos)
   const repositoryUrl =
@@ -593,7 +623,8 @@ function normalizeAgent(rawAgent: unknown): AgentCard {
     id,
     title:
       firstString(record, ["name", "title", "summary"]) ?? `Agent ${id.slice(0, 8)}`,
-    status: status ?? (record.archived === true ? "archived" : "no_status"),
+    status: status ?? (archived ? "archived" : "no_status"),
+    archived,
     latestRunId: undefined,
     durationMs: undefined,
     repository,
@@ -616,13 +647,13 @@ function normalizeAgent(rawAgent: unknown): AgentCard {
   }
 }
 
-function enrichAgentCardFromRuns(card: AgentCard, runs: RunSummary[]) {
+function enrichAgentCardFromRuns(card: AgentCard, runs: AgentRunSummary[]) {
   const latestRun = runs[0]
   if (!latestRun) {
     return
   }
 
-  if (card.status !== "archived" && latestRun.status) {
+  if (!card.archived && card.status !== "archived" && latestRun.status) {
     card.status = latestRun.status
   }
 
@@ -645,7 +676,7 @@ function enrichAgentCardFromRuns(card: AgentCard, runs: RunSummary[]) {
   }
 }
 
-function normalizeRun(rawRun: unknown): RunSummary {
+function normalizeRun(rawRun: unknown): AgentRunSummary {
   const record = asRecord(rawRun)
   const gitRecord = asRecord(record.git ?? record._git)
   const branchRecord = firstRecordFromArray(gitRecord.branches)
@@ -741,12 +772,151 @@ function normalizeModel(rawModel: unknown): ModelOption | null {
   if (!id) {
     return null
   }
+  const parameters = normalizeModelParameters(record)
+  const variants = normalizeModelVariants(record, parameters)
 
   return {
     id,
     label: firstString(record, ["displayName", "label", "name"]) ?? id,
     description: firstString(record, ["description"]),
+    parameters,
+    variants,
+    defaultParams: getDefaultModelParams(variants),
   }
+}
+
+function normalizeModelParameters(record: UnknownRecord): ModelParameterOption[] {
+  const parameters = new Map<string, ModelParameterOption>()
+
+  for (const rawParameter of extractArray(record.parameters, [])) {
+    const parameterRecord = asRecord(rawParameter)
+    const id = firstString(parameterRecord, ["id", "name"])
+    if (!id) {
+      continue
+    }
+
+    parameters.set(id, {
+      id,
+      label: firstString(parameterRecord, ["displayName", "label", "name"]) ?? labelFromId(id),
+      values: extractArray(parameterRecord.values, [])
+        .map((rawValue) => {
+          const valueRecord = asRecord(rawValue)
+          const valueId =
+            typeof rawValue === "string"
+              ? rawValue
+              : firstString(valueRecord, ["value", "id", "name"])
+          return valueId
+            ? {
+                id: valueId,
+                label:
+                  firstString(valueRecord, ["displayName", "label", "name"]) ??
+                  labelFromId(valueId),
+              }
+            : null
+        })
+        .filter(
+          (value): value is ModelParameterOption["values"][number] => value !== null
+        ),
+    })
+  }
+
+  for (const rawVariant of extractArray(record.variants, [])) {
+    for (const param of normalizeModelParams(asRecord(rawVariant).params)) {
+      const parameter = parameters.get(param.id) ?? {
+        id: param.id,
+        label: labelFromId(param.id),
+        values: [],
+      }
+
+      if (!parameter.values.some((value) => value.id === param.value)) {
+        parameter.values.push({
+          id: param.value,
+          label: labelFromId(param.value),
+        })
+      }
+
+      parameters.set(param.id, parameter)
+    }
+  }
+
+  return Array.from(parameters.values()).filter(
+    (parameter) => parameter.values.length > 0
+  )
+}
+
+function normalizeModelVariants(
+  record: UnknownRecord,
+  parameters: ModelParameterOption[]
+): ModelVariantOption[] {
+  return extractArray(record.variants, [])
+    .map((rawVariant, index) => {
+      const variantRecord = asRecord(rawVariant)
+      const params = normalizeModelParams(variantRecord.params)
+      const label =
+        firstString(variantRecord, ["displayName", "label", "name"]) ??
+        formatModelParamsLabel(params, parameters) ??
+        `Variant ${index + 1}`
+
+      return {
+        id: firstString(variantRecord, ["id", "name"]) ?? modelParamsKey(params),
+        label,
+        description: firstString(variantRecord, ["description"]),
+        params,
+        isDefault: variantRecord.isDefault === true,
+      }
+    })
+    .filter((variant) => variant.params.length > 0 || variant.label.trim())
+}
+
+function normalizeModelParams(value: unknown): ModelParamOption[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+
+  return value
+    .map((rawParam) => {
+      const paramRecord = asRecord(rawParam)
+      const id = firstString(paramRecord, ["id", "name"])
+      const paramValue = firstString(paramRecord, ["value", "id", "name"])
+      return id && paramValue ? { id, value: paramValue } : null
+    })
+    .filter((param): param is ModelParamOption => param !== null)
+}
+
+function getDefaultModelParams(variants: ModelVariantOption[]): ModelParamOption[] {
+  return variants.find((variant) => variant.isDefault)?.params ?? variants[0]?.params ?? []
+}
+
+function formatModelParamsLabel(
+  params: ModelParamOption[],
+  parameters: ModelParameterOption[]
+) {
+  const label = params
+    .map((param) => {
+      const parameter = parameters.find((item) => item.id === param.id)
+      const value = parameter?.values.find((item) => item.id === param.value)
+      const parameterLabel = parameter?.label ?? labelFromId(param.id)
+      const valueLabel = value?.label ?? labelFromId(param.value)
+
+      if (labelsMatch(parameterLabel, valueLabel)) {
+        return valueLabel
+      }
+
+      return `${parameterLabel}: ${valueLabel}`
+    })
+    .filter(Boolean)
+    .join(", ")
+
+  return label || undefined
+}
+
+function modelParamsKey(params: ModelParamOption[]) {
+  const key = params
+    .map((param) => `${param.id}:${param.value}`)
+    .sort()
+    .join("|")
+
+  return key || "default"
 }
 
 function normalizeRepository(rawRepository: unknown): RepositoryOption | null {
@@ -916,6 +1086,22 @@ function labelFromRepositoryString(value: string) {
     .replace(/^https:\/\/github\.com\//, "")
     .replace(/^github\.com\//, "")
     .replace(/\.git$/, "")
+}
+
+function labelFromId(id: string) {
+  return id
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ")
+}
+
+function labelsMatch(left: string, right: string) {
+  return normalizeLabel(left) === normalizeLabel(right)
+}
+
+function normalizeLabel(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "")
 }
 
 function getArtifactPreviewKind(
