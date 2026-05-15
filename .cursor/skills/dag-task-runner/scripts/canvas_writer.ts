@@ -178,6 +178,20 @@ const BODY = String.raw`const NODE_W = 200;
 const NODE_H = 64;
 const SCROLL_STORAGE_KEY = 'dag-task-runner:scroll-y';
 const COMPLETED_DOT_COLOR = '#22c55e';
+const COMPLEXITY_COLOR_LOW = '#2563eb';
+const COMPLEXITY_COLOR_MED = '#ca8a04';
+const COMPLEXITY_COLOR_HIGH = '#dc2626';
+
+function complexityAccent(c: Complexity): string {
+  switch (c) {
+    case 'LOW':
+      return COMPLEXITY_COLOR_LOW;
+    case 'MED':
+      return COMPLEXITY_COLOR_MED;
+    case 'HIGH':
+      return COMPLEXITY_COLOR_HIGH;
+  }
+}
 
 function pillToneFor(status: TaskStatus): 'neutral' | 'info' | 'success' | 'warning' {
   switch (status) {
@@ -192,14 +206,14 @@ function pillToneFor(status: TaskStatus): 'neutral' | 'info' | 'success' | 'warn
   }
 }
 
-function complexityTone(c: Complexity): 'neutral' | 'info' | 'warning' {
+function complexityTone(c: Complexity): 'info' | 'warning' | 'danger' {
   switch (c) {
-    case 'HIGH':
-      return 'warning';
-    case 'MED':
-      return 'info';
     case 'LOW':
-      return 'neutral';
+      return 'info';
+    case 'MED':
+      return 'warning';
+    case 'HIGH':
+      return 'danger';
   }
 }
 
@@ -407,6 +421,15 @@ function DAGGraph({
               fill={nodeFill(t.status)}
               stroke={nodeStroke(t.status)}
               strokeWidth={t.status === 'RUNNING' ? 2 : 1}
+            />
+            <rect
+              x={6}
+              y={10}
+              width={4}
+              height={NODE_H - 20}
+              rx={2}
+              ry={2}
+              fill={complexityAccent(t.complexity)}
             />
             <text
               x={12}
